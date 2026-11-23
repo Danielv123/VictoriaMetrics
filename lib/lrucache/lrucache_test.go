@@ -120,6 +120,25 @@ func TestCache(t *testing.T) {
 	}
 }
 
+func TestCacheAdjustEntrySize(t *testing.T) {
+	const limit = 100
+	c := NewCache(func() uint64 { return limit })
+	defer c.MustStop()
+	e := &testEntry{}
+	c.PutEntry("k", e)
+	base := c.SizeBytes()
+	delta := int64(limit - base)
+	if !c.TryAdjustEntrySize("k", e, delta) || c.SizeBytes() != limit {
+		t.Fatal("could not reserve the available space")
+	}
+	if c.TryAdjustEntrySize("k", e, 1) || c.TryAdjustEntrySize("k", e, -delta-1) || c.SizeBytes() != limit {
+		t.Fatal("invalid adjustment changed the cache size")
+	}
+	if !c.TryAdjustEntrySize("k", e, -delta) || c.SizeBytes() != base {
+		t.Fatal("did not release the reserved space")
+	}
+}
+
 func TestCacheConcurrentAccess(_ *testing.T) {
 	const sizeMaxBytes = uint64(16 * 1024 * 1024)
 	getMaxSize := func() uint64 {

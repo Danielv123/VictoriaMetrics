@@ -26,6 +26,8 @@ See also [LTS releases](https://docs.victoriametrics.com/victoriametrics/lts-rel
 
 ## tip
 
+* BUGFIX: [single-node VictoriaMetrics](https://docs.victoriametrics.com/victoriametrics/) and `vmstorage` now count space reserved for regexp match results toward the storage regexp cache's memory limit. This bounds cache growth when regexp filters match against many distinct label values. See [#11935](https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11935).
+
 ## [v1.157.0](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.157.0)
 
 Released at 2026-11-23

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/atomicutil"
@@ -464,7 +465,7 @@ func (tf *tagFilter) Init(commonPrefix, key, value []byte, isNegative, isRegexp 
 		tf.matchCost = fullMatchCost
 		return nil
 	}
-	rcv, err := getRegexpFromCache(expr)
+	rcv, err := getRegexpFromCache(regexpCache, expr)
 	if err != nil {
 		return err
 	}
@@ -532,8 +533,8 @@ func RegexpCacheMisses() uint64 {
 	return regexpCache.Misses()
 }
 
-func getRegexpFromCache(expr string) (*regexpCacheValue, error) {
-	if rcv := regexpCache.GetEntry(expr); rcv != nil {
+func getRegexpFromCache(cache *lrucache.Cache, expr string) (*regexpCacheValue, error) {
+	if rcv := cache.GetEntry(expr); rcv != nil {
 		// Fast path - the regexp found in the cache.
 		return rcv.(*regexpCacheValue), nil
 	}
@@ -548,27 +549,24 @@ func getRegexpFromCache(expr string) (*regexpCacheValue, error) {
 	}
 
 	sExpr := expr
-	orValues := regexutil.GetOrValuesPromRegex(sExpr)
-	var reMatch func(b []byte) bool
-	var reCost uint64
-	var literalSuffix string
-	if len(orValues) > 0 {
-		reMatch, reCost = newMatchFuncForOrSuffixes(orValues)
+	var rcv regexpCacheValue
+	rcv.orValues = regexutil.GetOrValuesPromRegex(sExpr)
+	if len(rcv.orValues) > 0 {
+		rcv.reMatch, rcv.reCost = newMatchFuncForOrSuffixes(rcv.orValues)
 	} else {
-		reMatch, literalSuffix, reCost = getOptimizedReMatchFunc(re.Match, sExpr)
+		adjustSize := func(delta int64) bool {
+			return cache.TryAdjustEntrySize(exprOrig, &rcv, delta)
+		}
+		rcv.reMatch, rcv.literalSuffix, rcv.reCost = rcv.getOptimizedReMatchFunc(re, sExpr, adjustSize)
 	}
 
-	// Put the reMatch in the cache.
-	var rcv regexpCacheValue
-	rcv.orValues = orValues
-	rcv.reMatch = reMatch
-	rcv.reCost = reCost
-	rcv.literalSuffix = literalSuffix
-	// heuristic for rcv in-memory size
-	rcv.sizeBytes = uint64(8*len(exprOrig) + len(literalSuffix))
-	regexpCache.PutEntry(exprOrig, &rcv)
-
-	return &rcv, nil
+	// Estimate the compiled regexp and the matcher. Cached match results
+	// are charged separately as they are added.
+	rcv.sizeBytes = uint64(8*len(exprOrig) + len(rcv.literalSuffix))
+	if matcher := rcv.matcher.Load(); matcher != nil {
+		rcv.sizeBytes += uint64(unsafe.Sizeof(*matcher))
+	}
+	return cache.GetOrPutEntry(exprOrig, &rcv).(*regexpCacheValue), nil
 }
 
 func newMatchFuncForOrSuffixes(orValues []string) (reMatch func(b []byte) bool, reCost uint64) {
@@ -604,29 +602,31 @@ func newMatchFuncForOrSuffixes(orValues []string) (reMatch func(b []byte) bool, 
 //	'.+literal.*'
 //	'.+literal.+'
 //
-// It returns reMatch if it cannot find optimized function.
+// It returns a cached regexp matcher if it cannot find an optimized function.
 //
 // It also returns literal suffix from the expr.
-func getOptimizedReMatchFunc(reMatch func(b []byte) bool, expr string) (func(b []byte) bool, string, uint64) {
+func (rcv *regexpCacheValue) getOptimizedReMatchFunc(re *regexp.Regexp, expr string, adjustSize func(int64) bool) (func(b []byte) bool, string, uint64) {
 	sre, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		logger.Panicf("BUG: unexpected error when parsing verified expr=%q: %s", expr, err)
 	}
-	// Prepare fast string matcher for reMatch.
-	fsm := bytesutil.NewFastStringMatcher(func(s string) bool {
-		return reMatch(bytesutil.ToUnsafeBytes(s))
-	})
-	reMatchFast := func(b []byte) bool {
-		return fsm.Match(bytesutil.ToUnsafeString(b))
+	newMatcher := func() func([]byte) bool {
+		rcv.matcher.Store(bytesutil.NewBoundedStringMatcher(re.MatchString, adjustSize))
+		return func(b []byte) bool {
+			if fsm := rcv.matcher.Load(); fsm != nil {
+				return fsm.Match(bytesutil.ToUnsafeString(b))
+			}
+			// An active tag filter can outlive the regexp cache entry.
+			return re.Match(b)
+		}
 	}
 
-	if matchFunc, literalSuffix, reCost := getOptimizedReMatchFuncExt(reMatchFast, sre); matchFunc != nil {
+	if matchFunc, literalSuffix, reCost := getOptimizedReMatchFuncExt(newMatcher, sre); matchFunc != nil {
 		// Found optimized function for matching the expr.
 		suffixUnescaped := tagCharsReverseRegexpEscaper.Replace(literalSuffix)
 		return matchFunc, suffixUnescaped, reCost
 	}
-	// Fall back to reMatchFast.
-	return reMatchFast, "", reMatchCost
+	return newMatcher(), "", reMatchCost
 }
 
 // These cost values are used for sorting tag filters in ascending order or the required CPU time for execution.
@@ -641,7 +641,7 @@ const (
 	reMatchCost      = 100
 )
 
-func getOptimizedReMatchFuncExt(reMatch func(b []byte) bool, sre *syntax.Regexp) (func(b []byte) bool, string, uint64) {
+func getOptimizedReMatchFuncExt(newMatcher func() func([]byte) bool, sre *syntax.Regexp) (func(b []byte) bool, string, uint64) {
 	if isDotStar(sre) {
 		// '.*'
 		return func(_ []byte) bool {
@@ -657,7 +657,7 @@ func getOptimizedReMatchFuncExt(reMatch func(b []byte) bool, sre *syntax.Regexp)
 	switch sre.Op {
 	case syntax.OpCapture:
 		// Remove parenthesis from expr, i.e. '(expr) -> expr'
-		return getOptimizedReMatchFuncExt(reMatch, sre.Sub[0])
+		return getOptimizedReMatchFuncExt(newMatcher, sre.Sub[0])
 	case syntax.OpLiteral:
 		if !isLiteral(sre) {
 			return nil, "", 0
@@ -745,6 +745,7 @@ func getOptimizedReMatchFuncExt(reMatch func(b []byte) bool, sre *syntax.Regexp)
 			suffix = literals[len(literals)-1]
 			literals = literals[:len(literals)-1]
 		}
+		reMatch := newMatcher()
 		return func(b []byte) bool {
 			if len(suffix) > 0 && !bytes.HasSuffix(b, suffix) {
 				// Fast path - b has no the given suffix
@@ -866,10 +867,17 @@ var (
 )
 
 var (
-	regexpCache = lrucache.NewCache(getMaxRegexpCacheSize)
+	regexpCache = newRegexpCache(getMaxRegexpCacheSize)
 )
 
+func newRegexpCache(getMaxSize func() uint64) *lrucache.Cache {
+	return lrucache.NewCacheWithEvictionCallback(getMaxSize, func(e lrucache.Entry) {
+		e.(*regexpCacheValue).matcher.Store(nil)
+	})
+}
+
 type regexpCacheValue struct {
+	matcher       atomic.Pointer[bytesutil.BoundedStringMatcher]
 	orValues      []string
 	reMatch       func(b []byte) bool
 	reCost        uint64

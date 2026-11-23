@@ -2,11 +2,49 @@ package storage
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
+	"runtime"
+
+	"sync"
 	"testing"
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
 )
+
+func BenchmarkRegexpCacheWarmup(b *testing.B) {
+	// Workers share one regexp and scan their own label values repeatedly.
+	values := make([][][]byte, runtime.GOMAXPROCS(0))
+	for worker := range values {
+		values[worker] = make([][]byte, 256)
+		for i := range values[worker] {
+			values[worker][i] = marshalTagValue(nil, fmt.Appendf(nil, "value-%d-%d", worker, i))
+		}
+	}
+	expr := []byte("[a-z]+-[0-9]+-[0-9]+")
+	b.ReportAllocs()
+	for b.Loop() {
+		regexpCache.Reset()
+		var tf tagFilter
+		if err := tf.Init(nil, nil, expr, false, true); err != nil {
+			b.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for _, labels := range values {
+			wg.Go(func() {
+				for range 4 {
+					for _, label := range labels {
+						if ok, err := tf.matchSuffix(label); !ok || err != nil {
+							b.Errorf("unexpected match for %q: %v, %v", label, ok, err)
+							return
+						}
+					}
+				}
+			})
+		}
+		wg.Wait()
+	}
+}
 
 func BenchmarkTagFilterMatchSuffix(b *testing.B) {
 	b.Run("regexp-any-suffix-match", func(b *testing.B) {

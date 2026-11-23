@@ -32,6 +32,7 @@ type Cache struct {
 
 	// getMaxSizeBytes() is a callback, which returns the maximum allowed cache size in bytes.
 	getMaxSizeBytes func() uint64
+	onEvict         func(Entry)
 
 	// mu protects m and lah
 	mu sync.Mutex
@@ -53,6 +54,9 @@ type Entry interface {
 }
 
 type cacheEntry struct {
+	// Additional bytes reserved after the entry was inserted.
+	extraSizeBytes uint64
+
 	// The timestamp in seconds for the last access to the given entry.
 	lastAccessTime uint64
 
@@ -72,8 +76,15 @@ type cacheEntry struct {
 // callback.
 // Call MustStop() in order to free up resources occupied by Cache.
 func NewCache(getMaxSizeBytes func() uint64) *Cache {
+	return NewCacheWithEvictionCallback(getMaxSizeBytes, nil)
+}
+
+// NewCacheWithEvictionCallback creates a cache which calls onEvict when removing an entry.
+// onEvict runs under the cache lock and must not call back into the cache.
+func NewCacheWithEvictionCallback(getMaxSizeBytes func() uint64, onEvict func(Entry)) *Cache {
 	c := Cache{
 		getMaxSizeBytes:   getMaxSizeBytes,
+		onEvict:           onEvict,
 		m:                 make(map[string]*cacheEntry),
 		cleanerMustStopCh: make(chan struct{}),
 		cleanerStoppedCh:  make(chan struct{}),
@@ -94,6 +105,11 @@ func (c *Cache) Reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.onEvict != nil {
+		for _, ce := range c.m {
+			c.onEvict(ce.e)
+		}
+	}
 	c.m = make(map[string]*cacheEntry)
 	c.lah = nil
 	c.sizeBytes.Store(0)
@@ -154,13 +170,18 @@ func (c *Cache) GetEntry(k string) Entry {
 
 // PutEntry puts the given Entry e under the given key k into c.
 func (c *Cache) PutEntry(k string, e Entry) {
+	c.GetOrPutEntry(k, e)
+}
+
+// GetOrPutEntry returns the entry already stored under k, or inserts and returns e.
+func (c *Cache) GetOrPutEntry(k string, e Entry) Entry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	ce := c.m[k]
 	if ce != nil {
 		// The entry has been already registered by concurrent goroutine.
-		return
+		return ce.e
 	}
 	ce = &cacheEntry{
 		lastAccessTime: fasttime.UnixTimestamp(),
@@ -174,11 +195,45 @@ func (c *Cache) PutEntry(k string, e Entry) {
 	for c.SizeBytes() > maxSizeBytes && len(c.lah) > 0 {
 		c.removeLeastRecentlyAccessedItem()
 	}
+	return e
+}
+
+// TryAdjustEntrySize charges delta additional bytes to e or returns false if
+// the cache is busy, there is insufficient space, or k no longer refers to e.
+// A negative delta releases a previous charge. The dynamic type of e must be comparable.
+func (c *Cache) TryAdjustEntrySize(k string, e Entry, delta int64) bool {
+	if delta > 0 {
+		// A cache miss can return its result without waiting to insert it.
+		if !c.mu.TryLock() {
+			return false
+		}
+	} else {
+		c.mu.Lock()
+	}
+	defer c.mu.Unlock()
+	ce := c.m[k]
+	if ce == nil || ce.e != e {
+		return false
+	}
+	if delta > 0 {
+		maxSize := c.getMaxSizeBytes()
+		if uint64(delta) > maxSize || c.SizeBytes() > maxSize-uint64(delta) {
+			return false
+		}
+	} else if uint64(-delta) > ce.extraSizeBytes {
+		return false
+	}
+	ce.extraSizeBytes += uint64(delta)
+	c.updateSizeBytes(uint64(delta))
+	return true
 }
 
 func (c *Cache) removeLeastRecentlyAccessedItem() {
 	ce := c.lah[0]
-	c.updateSizeBytes(-(uint64(len(ce.k)) + ce.e.SizeBytes()))
+	if c.onEvict != nil {
+		c.onEvict(ce.e)
+	}
+	c.updateSizeBytes(-(uint64(len(ce.k)) + ce.e.SizeBytes() + ce.extraSizeBytes))
 	delete(c.m, ce.k)
 	heap.Pop(&c.lah)
 }

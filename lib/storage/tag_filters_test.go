@@ -3,6 +3,7 @@ package storage
 import (
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -679,7 +680,7 @@ func TestGetRegexpFromCache(t *testing.T) {
 	f := func(s string, orValuesExpected, expectedMatches, expectedMismatches []string, suffixExpected string) {
 		t.Helper()
 		for range 3 {
-			rcv, err := getRegexpFromCache(s)
+			rcv, err := getRegexpFromCache(regexpCache, s)
 			if err != nil {
 				t.Fatalf("unexpected error for s=%q: %s", s, err)
 			}
@@ -743,6 +744,90 @@ func TestGetRegexpFromCache(t *testing.T) {
 	// Graphite-like regexps
 	f(`foo\.[^.]*\.bar\.ba(xx|zz)[^.]*\.a`, nil, []string{"foo.ss.bar.baxx.a", "foo.s.bar.bazzasd.a"}, []string{"", "foo", "foo.ss.xar.baxx.a"}, ".a")
 	f(`foo\.[^.]*?\.bar\.baz\.aaa`, nil, []string{"foo.aa.bar.baz.aaa"}, []string{"", "foo"}, ".bar.baz.aaa")
+}
+
+func TestRegexpCacheMatchResultBudget(t *testing.T) {
+	maxSize := uint64(4096)
+	c := newRegexpCache(func() uint64 { return maxSize })
+	defer c.MustStop()
+	get := func(expr string) *regexpCacheValue {
+		t.Helper()
+		rcv, err := getRegexpFromCache(c, expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rcv
+	}
+	first := get("(?i)one")
+	inFlight := first.matcher.Load()
+	second := get("(?i)two")
+	baseSize := c.SizeBytes()
+	if !first.reMatch([]byte("ONE")) || first.reMatch([]byte("other")) {
+		t.Fatal("unexpected match results")
+	}
+	maxSize = c.SizeBytes()
+	if maxSize <= baseSize {
+		t.Fatal("match results were not charged to the regexp cache")
+	}
+	if !second.reMatch([]byte("TWO")) || second.reMatch([]byte("other")) || c.SizeBytes() != maxSize {
+		t.Fatal("expected correct uncached results at the shared limit")
+	}
+
+	// Inserting another regexp needs space. Evicting the oldest entry must
+	// release its results even while its match function is still in use.
+	third := get("(?i)six")
+	wantSize := baseSize // All three expressions have the same length.
+	if first.matcher.Load() != nil || c.SizeBytes() != wantSize {
+		t.Fatalf("unexpected size after eviction: got %d; want %d", c.SizeBytes(), wantSize)
+	}
+	if !first.reMatch([]byte("One")) || c.SizeBytes() != wantSize {
+		t.Fatal("evicted regexp did not match without caching")
+	}
+	if !third.reMatch([]byte("Six")) || c.SizeBytes() <= wantSize {
+		t.Fatal("new regexp could not reuse the released space")
+	}
+	c.Reset()
+	if !third.reMatch([]byte("SIX")) || c.SizeBytes() != 0 {
+		t.Fatal("reset left an active matcher caching results")
+	}
+	// A miss already in flight at eviction must not charge a replacement
+	// inserted under the same expression.
+	get("(?i)one")
+	size := c.SizeBytes()
+	if !inFlight.Match("oNe") || inFlight.Match(strings.Repeat("a", 33)) || c.SizeBytes() != size {
+		t.Fatal("stale matcher charged the replacement entry")
+	}
+	c.Reset()
+	maxSize = 0
+	if !get("(?i)one").reMatch([]byte("ONE")) || c.SizeBytes() != 0 {
+		t.Fatal("expected an uncached match with a zero budget")
+	}
+}
+
+func TestRegexpCacheConcurrentEviction(t *testing.T) {
+	const limit = 1024
+	c := newRegexpCache(func() uint64 { return limit })
+	defer c.MustStop()
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for i := range 64 {
+				rcv, err := getRegexpFromCache(c, "(?i)foo")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if worker == 0 && i%4 == 0 {
+					c.Reset()
+				}
+				if !rcv.reMatch([]byte("Foo")) || rcv.reMatch([]byte("BAR")) || c.SizeBytes() > limit {
+					t.Error("unexpected match result or cache size during eviction")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestTagFilterMatchSuffix(t *testing.T) {
