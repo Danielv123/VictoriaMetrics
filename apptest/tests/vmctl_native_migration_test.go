@@ -139,11 +139,12 @@ func testVmctlNativeProtocol(tc *apptest.TestCase, srcSut apptest.PrometheusWrit
 	want.Sort()
 
 	tc.MustStartVmctl("vmctl", vmctlFlags)
-	dstSut.ForceFlush(t)
 
 	tc.Assert(&apptest.AssertOptions{
 		Msg: "unexpected /prometheus/api/v1/export response",
 		Got: func() any {
+			// Cluster ingestion may finish after vmctl exits, so flush on every attempt.
+			dstSut.ForceFlush(t)
 			exported := dstSut.PrometheusAPIV1Export(t, `{__name__=~".*"}`, apptest.QueryOpts{
 				Start: "2025-05-30T16:39:36Z",
 				End:   "2025-05-30T16:39:37Z",
