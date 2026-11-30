@@ -16,7 +16,7 @@ func TestExecExprSuccess(t *testing.T) {
 		startTime:   120e6,
 		endTime:     210e6,
 		storageStep: 30e6,
-		currentTime: time.Unix(150e3, 0),
+		currentTime: time.Unix(150e3, 0).UTC(),
 	}
 	f := func(query string, expectedSeries []*series) {
 		t.Helper()
